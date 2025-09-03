@@ -1,3 +1,6 @@
+//узнать whisperCLIpath
+//и уточнить насчет директории temp
+
 package main
 
 import (
@@ -36,18 +39,22 @@ func main() {
 	apiPort := flag.String("port", "8080", "API HTTP server listen port")
 	uiPort := flag.String("ui-port", "7500", "UI HTTP server listen port")
 	baseURL := flag.String("whisper-server-url", "", "Base URL of transcription service")
+	whisperCLIPath := flag.String("whisper-cli-path", "", "Path to Whisper CLI (with timecodes)")
 	whisperModel := flag.String("whisper-model", "", "Whisper model to use")
 	maxAudioSize := flag.Int64("max-audio-size", 0, "Maximum audio file size in bytes")
 	flag.Parse()
 
-	if *baseURL == "" || *whisperModel == "" || *maxAudioSize == 0 {
-		log.Fatal("All flags --whisper-server-url, --whisper-model, and --max-audio-size must be set")
+	if *baseURL == "" || *whisperCLIPath == "" || *whisperModel == "" || *maxAudioSize == 0 {
+		log.Fatal("All flags --whisper-server-url, --whisper-cli-path, --whisper-model, and --max-audio-size must be set")
 	}
 
 	go func() {
 		http.HandleFunc("/", serveUploadForm)
 		http.HandleFunc("/transcribe/upload", func(w http.ResponseWriter, r *http.Request) {
 			uploadHandler(w, r, *baseURL, *whisperModel, *maxAudioSize)
+		})
+		http.HandleFunc("/transcribe-timecodes/upload", func(w http.ResponseWriter, r *http.Request) {
+			uploadForTimecodesHandler(w, r, *whisperCLIPath, *whisperModel, *maxAudioSize)
 		})
 		log.Printf("UI server listening on :%s...", *uiPort)
 		http.ListenAndServe(":"+*uiPort, nil)
@@ -247,6 +254,60 @@ func uploadHandler(w http.ResponseWriter, r *http.Request, whisperURL, model str
 </html>`))
 
 	tmpl.Execute(w, TranscriptionPageData{Text: result.Text})
+}
+
+func uploadForTimecodesHandler(w http.ResponseWriter, r *http.Request, whisperPath, model string, maxSize int64) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Only POST supported", http.StatusMethodNotAllowed)
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxSize)
+	err := r.ParseMultipartForm(maxSize)
+	if err != nil {
+		http.Error(w, "File too large", http.StatusBadRequest)
+		return
+	}
+
+	file, header, err := r.FormFile("file")
+	if err != nil {
+		http.Error(w, "Missing file", http.StatusBadRequest)
+		return
+	}
+	defer file.Close()
+
+	tmpDir := os.TempDir()
+	tmpFile := filepath.Join(tmpDir, header.Filename)
+	out, err := os.Create(tmpFile)
+	if err != nil {
+		http.Error(w, "Failed to create temp file", http.StatusInternalServerError)
+		return
+	}
+	_, err = io.Copy(out, file)
+	out.Close()
+	if err != nil {
+		http.Error(w, "Failed to save temp file", http.StatusInternalServerError)
+		return
+	}
+	defer os.Remove(tmpFile)
+
+	cmd := exec.Command(whisperPath,
+		"-m", model,
+		"-l", "RU",
+		tmpFile,
+	)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+
+	err = cmd.Run()
+	if err != nil {
+		http.Error(w, "Whisper failed: "+stderr.String(), http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Write(stdout.Bytes())
 }
 
 func extractURLFromText(text string) string {
